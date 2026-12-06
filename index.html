@@ -181,6 +181,25 @@ button:hover { transform:translateY(-2px); }
 #power-status { font-size:11px; color:#a2dce8; letter-spacing:.06em; min-height:18px; text-align:center; }
 .power-pickup { position:absolute; width:34px; height:34px; border-radius:9px; background:#102035; color:#fff; border:2px solid #c08aff; box-shadow:0 0 20px #b763ff88; display:grid; place-items:center; font-weight:800; font-size:19px; pointer-events:none; z-index:6; }
 @media(max-width:600px) { #powers-grid { grid-template-columns:repeat(2,1fr); } .power-card { padding:12px; gap:5px; } }
+/* Game feel: goal shake, score pop, serve blink and end-of-match screen. */
+#game.goal-shake { animation:goal-shake .35s ease-out; }
+@keyframes goal-shake { 0%,100% { transform:translate(0,0); } 20% { transform:translate(-7px,3px); } 40% { transform:translate(6px,-4px); } 60% { transform:translate(-4px,2px); } 80% { transform:translate(2px,-1px); } }
+#score span { display:inline-block; }
+#score span.score-pop { animation:score-pop .55s ease-out; }
+@keyframes score-pop { 30% { transform:scale(1.7); color:#68e3ef; text-shadow:0 0 18px #68e3ef; } 100% { transform:scale(1); } }
+#ball.serving { animation:serve-blink .25s steps(2) infinite; }
+@keyframes serve-blink { 50% { opacity:.25; } }
+#win-overlay { position:absolute; inset:0; z-index:30; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; background:#030a14c4; backdrop-filter:blur(4px); text-align:center; animation:win-in .4s ease-out; cursor:default; }
+#win-title { font-size:clamp(28px,6vw,52px); font-weight:900; letter-spacing:.04em; color:#9bf4fa; text-shadow:0 0 30px #68e3ef80; }
+#win-overlay.lost #win-title { color:#f7a869; text-shadow:0 0 30px #f7a86980; }
+#win-score { color:#c5e5ee; font-size:16px; letter-spacing:.12em; }
+.win-actions { display:flex; gap:12px; margin-top:14px; flex-wrap:wrap; justify-content:center; }
+.win-actions button { background:#142a3c; color:#c5e5ee; border-color:#315067; padding:12px 22px; letter-spacing:.1em; }
+.win-actions #win-again { background:#68e3ef; color:#03131e; font-weight:800; border:0; }
+@keyframes win-in { from { opacity:0; transform:scale(.96); } to { opacity:1; transform:scale(1); } }
+.win-particle { z-index:35; }
+#game-toolbar #soundButton { min-width:48px; font-size:16px; padding:8px 12px; }
+@media(prefers-reduced-motion:reduce) { #game.goal-shake, #score span.score-pop, #ball.serving, #win-overlay { animation:none; } }
 </style>
 <link rel="stylesheet" href="experience.css?v=online-20261012">
 <link rel="stylesheet" href="matchmaking.css?v=online-20261012">
@@ -225,13 +244,14 @@ button:hover { transform:translateY(-2px); }
 <header id="game-header" hidden><span class="eyebrow">FRAMBER RODRIGUEZ</span><h1>PIN-PON</h1><p>↑ / ↓ or W / S to move · Space to serve · Drag to play on touchscreens</p></header>
     <audio id="backgroundMusic" loop></audio>
     <div id="game-container" hidden>
-<div id="game-toolbar"><button id="back-menu">Main Menu</button><button id="stopButton" disabled>STOP</button><button id="customize-button">Customize Colors</button></div>
+<div id="game-toolbar"><button id="back-menu">Main Menu</button><button id="stopButton" disabled>STOP</button><button id="customize-button">Customize Colors</button><button id="soundButton" aria-label="Sound" title="Sound (M)">🔊</button></div>
 <div id="color-editor" hidden><p id="color-hint">Select the table, ball or either paddle.</p><label id="selected-color-label" for="selected-color" hidden>Selected object color</label><input id="selected-color" type="color" hidden><button id="finish-customize">Done</button></div>
         <div id="game">
             <div id="score" role="status" aria-live="polite"><span id="player1Score">0</span> - <span id="player2Score">0</span></div>
             <div id="player1" class="player"></div>
             <div id="player2" class="player"></div>
             <div id="ball"></div>
+            <div id="win-overlay" hidden role="dialog" aria-labelledby="win-title"><p id="win-title"></p><p id="win-score"></p><div class="win-actions"><button id="win-again">START MATCH</button><button id="win-menu">Main Menu</button></div></div>
         </div>
         <p id="power-status" role="status" aria-live="polite">POWER-UPS · ON</p><div id="controls" aria-label="Game Controls">
              <div id="modeSelection">
@@ -298,6 +318,38 @@ button:hover { transform:translateY(-2px); }
             const PLAYER_SPEED = 6; const MAX_BOUNCE_ANGLE = Math.PI / 4;
             const INITIAL_BALL_SPEED = 5; const BALL_SPEED_INCREASE = 0.2;
             const WIN_PARTICLE_COUNT = 40;
+            const FRAME_MS = 1000 / 60; // reference frame: speeds above are "pixels per 60 Hz frame"
+            const SERVE_DELAY_MS = 750; // short breath before a centre serve so players can get ready
+            const MAX_BALL_SPEED = 14;
+            // --- Sound effects (Web Audio, no files needed). M or the speaker button toggles them. ---
+            const Sound = (() => {
+                let ctx = null; let muted = false; let lastHit = 0;
+                try { muted = localStorage.getItem('pinpon-muted') === '1'; } catch (_) {}
+                function tone(freq, dur, type = 'square', vol = .07, slide = 0, delay = 0) {
+                    if (muted) return;
+                    try {
+                        ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+                        if (ctx.state === 'suspended') ctx.resume();
+                        const start = ctx.currentTime + delay, o = ctx.createOscillator(), g = ctx.createGain();
+                        o.type = type; o.frequency.setValueAtTime(freq, start);
+                        if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, freq + slide), start + dur);
+                        g.gain.setValueAtTime(vol, start); g.gain.exponentialRampToValueAtTime(.0001, start + dur);
+                        o.connect(g).connect(ctx.destination); o.start(start); o.stop(start + dur + .02);
+                    } catch (_) {}
+                }
+                function throttled() { const now = performance.now(); if (now - lastHit < 35) return true; lastHit = now; return false; }
+                return {
+                    paddle(speed) { if (!throttled()) tone(360 + speed * 24, .07, 'square', .06); },
+                    wall() { if (!throttled()) tone(220, .05, 'triangle', .07); },
+                    point(good) { tone(good ? 520 : 300, .28, 'sawtooth', .05, good ? 260 : -150); },
+                    power() { tone(880, .1, 'sine', .08, 440); tone(1320, .14, 'sine', .06, 0, .08); },
+                    shield() { tone(600, .15, 'triangle', .08, -300); },
+                    victory() { [523, 659, 784, 1047].forEach((f, i) => tone(f, .2, 'square', .05, 0, i * .12)); },
+                    defeat() { [392, 330, 262].forEach((f, i) => tone(f, .25, 'triangle', .07, 0, i * .16)); },
+                    get muted() { return muted; },
+                    toggle() { muted = !muted; try { localStorage.setItem('pinpon-muted', muted ? '1' : '0'); } catch (_) {} return muted; }
+                };
+            })();
              // --- Game State --- (Same)
              let player1, player2, ball, ai;
              let score = [0, 0]; let lastUpdate = 0; let gameRunning = false;
@@ -398,7 +450,7 @@ button:hover { transform:translateY(-2px); }
                 if (!collector) return;
                 const side = collector.lastHitter ? collector.lastHitter.side : (collector.velocity[0] > 0 ? 'left' : 'right');
                 const id = pickup.id;
-                emitImpact(pickup.x+17,pickup.y+17,'#c08aff'); removePickup();
+                emitImpact(pickup.x+17,pickup.y+17,'#c08aff'); removePickup(); Sound.power();
                 if (id === 'multiball') spawnMultiball(collector);
                 else {
                     activeEffects = activeEffects.filter(e => !(e.id === id && (id === 'slow' || id === 'bigball' || e.side === side)));
@@ -414,7 +466,7 @@ button:hover { transform:translateY(-2px); }
                 current.x = side === 'left' ? 1 : game.clientWidth-current.size-1;
                 current.velocity[0] = (side === 'left' ? 1 : -1) * Math.abs(current.velocity[0]);
                 emitImpact(side === 'left' ? 0 : game.clientWidth,current.y+current.size/2,'#c08aff');
-                applyPowerDimensions(); updatePowerStatus(); return true;
+                applyPowerDimensions(); updatePowerStatus(); Sound.shield(); return true;
             }
             function getLiveBalls() { return ball ? [ball,...extraBalls] : []; }
             function clearExtraBalls() {
@@ -523,9 +575,99 @@ button:hover { transform:translateY(-2px); }
                 game.appendChild(ring); setTimeout(() => ring.remove(), 450);
             }
             // --- Classes (Player, Ball, AI - Unchanged structurally) ---
-              class Player { /* ... Player class code ... */ constructor(id, side) { this.el = document.getElementById(id); if (!this.el) { throw new Error(`Player element not found: ${id}`); } this.side = side; this.height = PADDLE_HEIGHT; this.width = PADDLE_WIDTH; this.speed = PLAYER_SPEED; this.y = (game.clientHeight - this.height) / 2; } update(deltaTime) { let dy = 0; if (!gameRunning) return; if (gameMode === '1p') { if (this.side === 'left') { if (keysPressed['arrowup'] || keysPressed['w']) { dy = -this.speed; } if (keysPressed['arrowdown'] || keysPressed['s']) { dy = this.speed; } } } else { if (this.side === 'left') { if (keysPressed['arrowup']) { dy = -this.speed; } if (keysPressed['arrowdown']) { dy = this.speed; } } else if (this.side === 'right') { if (keysPressed['w']) { dy = -this.speed; } if (keysPressed['s']) { dy = this.speed; } } } if (dy !== 0) { this.move(dy); } if (keysPressed[' '] && ball.owner === this) { this.fire(); } } move(dy) { const newY = this.y + dy; const maxY = game.clientHeight - this.height; this.y = Math.max(0, Math.min(newY, maxY)); this.el.style.top = `${this.y}px`; } fire() { if (ball.owner === this) { let angle = (Math.random() - 0.5) * Math.PI / 6; if (gameMode === '1p' && this.side === "right" && player1) { const playerCenterY = player1.y + player1.height / 2; const paddleCenterY = this.y + this.height / 2; const targetY = game.clientHeight / 2 + (playerCenterY - paddleCenterY) * 0.2; const deltaY = targetY - (this.y + this.height / 2); const targetAngle = Math.atan2(deltaY, game.clientWidth * 0.8); angle = Math.max(-MAX_BOUNCE_ANGLE * 0.8, Math.min(targetAngle, MAX_BOUNCE_ANGLE * 0.8)); } const directionX = this.side === "left" ? 1 : -1; ball.velocity = [ directionX * currentBallSpeed * Math.cos(angle), currentBallSpeed * Math.sin(angle) ]; ball.owner = null; ball.lastHitter = this; lastHitter = this; } } getCenterY() { return this.y + this.height / 2; } }
-              class Ball { /* ... Ball class code ... */ constructor() { this.el = ballEl; if(!this.el) { throw new Error("Ball element not found"); } this.size = BALL_SIZE; this.reset(null); } reset(ownerInstance = null) { clearExtraBalls(); clearBallTrail(); this.lastHitter = null; lastHitter = null; this.owner = ownerInstance; currentBallSpeed = INITIAL_BALL_SPEED; if (this.owner) { this.followOwner(); this.velocity = [0, 0]; } else { this.x = (game.clientWidth - this.size) / 2; this.y = (game.clientHeight - this.size) / 2; const angle = (Math.random() * Math.PI / 2) - Math.PI / 4; const directionX = Math.random() < 0.5 ? 1 : -1; this.velocity = [ directionX * currentBallSpeed * Math.cos(angle), currentBallSpeed * Math.sin(angle) ]; this.owner = null; } this.updateVisual(); updatePowerStatus(); } update(deltaTime) { if (!gameRunning && !this.owner) return; if (this.owner) { this.followOwner(); } else { const powerSpeed = activeEffects.some(e => e.id === "slow") ? .55 : 1; this.x += this.velocity[0] * powerSpeed; this.y += this.velocity[1] * powerSpeed; if (this.y <= 0) { this.y = 0; emitImpact(this.x + this.size / 2, 0, ballColorPicker.value); this.velocity[1] *= -1; } else if (this.y >= game.clientHeight - this.size) { this.y = game.clientHeight - this.size; emitImpact(this.x + this.size / 2, game.clientHeight, ballColorPicker.value); this.velocity[1] *= -1; } } this.updateVisual(); } followOwner() { if (!this.owner) return; const ownerY = this.owner.y; const ownerCenterY = ownerY + this.owner.height / 2; this.y = ownerCenterY - this.size / 2; if (this.owner.side === "left") { this.x = this.owner.width + 10 + 5; } else { this.x = game.clientWidth - this.owner.width - 10 - this.size - 5; } } updateVisual() { if (this.el) { this.el.style.left = `${this.x}px`; this.el.style.top = `${this.y}px`; if (this.el === ballEl) renderBallTrail(this); } } }
-              class AI { /* ... AI class code (speed change applied in setDifficulty) ... */ constructor(playerToControl) { this.ctl = playerToControl; this.difficultyFactor = 0.7; this.reactionTimer = 0; this.reactionDelay = 150; this.fireDelay = 500; this.fireTimer = 0; this.predictiveError = 0.1; this.maxSpeedMultiplier = 1.0; } setDifficulty(level) { /* console.log(`AI Difficulty set to: ${level}`); */ switch(level) { case 'easy': this.difficultyFactor = 0.4; this.reactionDelay = 300; this.fireDelay = 800; this.predictiveError = 0.3; this.maxSpeedMultiplier = 1.0; break; case 'normal': this.difficultyFactor = 0.7; this.reactionDelay = 180; this.fireDelay = 600; this.predictiveError = 0.15; this.maxSpeedMultiplier = 1.0; break; case 'hard': this.difficultyFactor = 1.0; this.reactionDelay = 100; this.fireDelay = 400; this.predictiveError = 0.08; this.maxSpeedMultiplier = 1.2; break; case 'veryHard': this.difficultyFactor = 1.3; this.reactionDelay = 50; this.fireDelay = 250; this.predictiveError = 0.04; this.maxSpeedMultiplier = 1.4; break; case 'impossible': this.difficultyFactor = 1.8; this.reactionDelay = 0; this.fireDelay = 150; this.predictiveError = 0.01; this.maxSpeedMultiplier = 1.5; break; } /* console.log(` -> Speed Multiplier: ${this.maxSpeedMultiplier}`); */ } update(deltaTime) { /* ... AI update logic ... */ if (!gameRunning) return; const targetBall=getAITarget(); if (targetBall.owner === this.ctl) { this.fireTimer += deltaTime; if (this.fireTimer >= this.fireDelay) { this.ctl.fire(); this.fireTimer = 0; } return; } else { this.fireTimer = 0; } this.reactionTimer += deltaTime; if (this.reactionTimer >= this.reactionDelay && targetBall.velocity[0] > 0) { this.reactionTimer = 0; const distanceToPaddle = game.clientWidth - this.ctl.width - 10 - targetBall.x; const ballSpeedX = Math.max(Math.abs(targetBall.velocity[0]), 1); const timeToReach = distanceToPaddle / ballSpeedX; let predictedBallY = targetBall.y + targetBall.velocity[1] * timeToReach; const errorAmount = (Math.random() - 0.5) * 2 * this.predictiveError * game.clientHeight; predictedBallY += errorAmount; if (predictedBallY < 0 || predictedBallY > game.clientHeight - targetBall.size) { if (predictedBallY < 0) { predictedBallY = Math.abs(predictedBallY); } else { predictedBallY = (game.clientHeight - targetBall.size) - (predictedBallY - (game.clientHeight - targetBall.size)); } } const targetY = Math.max(targetBall.size / 2, Math.min(predictedBallY, game.clientHeight - targetBall.size / 2)); const paddleCenter = this.ctl.getCenterY(); const targetPaddleCenter = targetY; let dy = 0; const deadZone = this.ctl.height * 0.1 * (1 / this.difficultyFactor) ; if (paddleCenter < targetPaddleCenter - deadZone) { dy = this.ctl.speed * this.maxSpeedMultiplier; } else if (paddleCenter > targetPaddleCenter + deadZone) { dy = -this.ctl.speed * this.maxSpeedMultiplier; } if (dy !== 0) { this.ctl.move(dy); } } } }
+              // All speeds are expressed in pixels per 60 Hz frame and scaled by real elapsed time,
+              // so the match plays at the same pace on 60 Hz, 144 Hz or throttled screens.
+              class Player {
+                  constructor(id, side) { this.el = document.getElementById(id); if (!this.el) { throw new Error(`Player element not found: ${id}`); } this.side = side; this.height = PADDLE_HEIGHT; this.width = PADDLE_WIDTH; this.speed = PLAYER_SPEED; this.y = (game.clientHeight - this.height) / 2; this.prevY = this.y; this.vy = 0; }
+                  update(deltaTime) {
+                      if (!gameRunning) return;
+                      const k = deltaTime / FRAME_MS; let dir = 0;
+                      if (gameMode === '1p') { if (this.side === 'left') { if (keysPressed['arrowup'] || keysPressed['w']) dir -= 1; if (keysPressed['arrowdown'] || keysPressed['s']) dir += 1; } }
+                      else if (this.side === 'left') { if (keysPressed['arrowup']) dir -= 1; if (keysPressed['arrowdown']) dir += 1; }
+                      else { if (keysPressed['w']) dir -= 1; if (keysPressed['s']) dir += 1; }
+                      if (dir !== 0) this.move(dir * this.speed * k);
+                      if (keysPressed[' '] && ball.owner === this) this.fire();
+                  }
+                  move(dy) { const maxY = game.clientHeight - this.height; this.y = Math.max(0, Math.min(this.y + dy, maxY)); this.el.style.top = `${this.y}px`; }
+                  fire() {
+                      if (ball.owner !== this) return;
+                      let angle = (Math.random() - 0.5) * Math.PI / 6;
+                      if (gameMode === '1p' && this.side === "right" && player1) { const playerCenterY = player1.y + player1.height / 2; const paddleCenterY = this.y + this.height / 2; const targetY = game.clientHeight / 2 + (playerCenterY - paddleCenterY) * 0.2; const deltaY = targetY - paddleCenterY; const targetAngle = Math.atan2(deltaY, game.clientWidth * 0.8); angle = Math.max(-MAX_BOUNCE_ANGLE * 0.8, Math.min(targetAngle, MAX_BOUNCE_ANGLE * 0.8)); }
+                      const directionX = this.side === "left" ? 1 : -1;
+                      ball.velocity = [ directionX * currentBallSpeed * Math.cos(angle), currentBallSpeed * Math.sin(angle) ];
+                      ball.owner = null; ball.serveWait = 0; ball.el.classList.remove('serving'); ball.lastHitter = this; lastHitter = this;
+                      Sound.paddle(currentBallSpeed);
+                  }
+                  getCenterY() { return this.y + this.height / 2; }
+              }
+              class Ball {
+                  constructor() { this.el = ballEl; if(!this.el) { throw new Error("Ball element not found"); } this.size = BALL_SIZE; this.serveWait = 0; this.reset(null); }
+                  reset(ownerInstance = null) {
+                      clearExtraBalls(); clearBallTrail(); this.lastHitter = null; lastHitter = null; this.owner = ownerInstance; currentBallSpeed = INITIAL_BALL_SPEED;
+                      if (this.owner) { this.followOwner(); this.velocity = [0, 0]; this.serveWait = 0; }
+                      else {
+                          this.x = (game.clientWidth - this.size) / 2; this.y = (game.clientHeight - this.size) / 2;
+                          const angle = (Math.random() * Math.PI / 2) - Math.PI / 4; const directionX = Math.random() < 0.5 ? 1 : -1;
+                          this.velocity = [ directionX * currentBallSpeed * Math.cos(angle), currentBallSpeed * Math.sin(angle) ];
+                          this.owner = null; this.serveWait = SERVE_DELAY_MS;
+                      }
+                      this.el.classList.toggle('serving', this.serveWait > 0);
+                      this.updateVisual(); updatePowerStatus();
+                  }
+                  update(deltaTime, render = true) {
+                      if (!gameRunning && !this.owner) return;
+                      if (this.owner) { this.followOwner(); }
+                      else if (this.serveWait > 0) { this.serveWait -= deltaTime; if (this.serveWait <= 0) this.el.classList.remove('serving'); }
+                      else {
+                          const k = deltaTime / FRAME_MS * (activeEffects.some(e => e.id === "slow") ? .55 : 1);
+                          this.x += this.velocity[0] * k; this.y += this.velocity[1] * k;
+                          if (this.y <= 0) { this.y = 0; emitImpact(this.x + this.size / 2, 0, ballColorPicker.value); this.velocity[1] = Math.abs(this.velocity[1]); Sound.wall(); }
+                          else if (this.y >= game.clientHeight - this.size) { this.y = game.clientHeight - this.size; emitImpact(this.x + this.size / 2, game.clientHeight, ballColorPicker.value); this.velocity[1] = -Math.abs(this.velocity[1]); Sound.wall(); }
+                      }
+                      if (render) this.updateVisual();
+                  }
+                  followOwner() { if (!this.owner) return; this.y = this.owner.y + this.owner.height / 2 - this.size / 2; this.x = this.owner.side === "left" ? this.owner.width + 15 : game.clientWidth - this.owner.width - 15 - this.size; }
+                  updateVisual() { if (this.el) { this.el.style.left = `${this.x}px`; this.el.style.top = `${this.y}px`; if (this.el === ballEl) renderBallTrail(this); } }
+              }
+              // AI: re-reads the court every `reaction` ms, but glides toward its target every frame.
+              // Each difficulty changes reaction time, aim error and top speed, so every level plays differently.
+              const AI_LEVELS = {
+                  easy:       { reaction: 360, error: .24, speed: .5, fire: 850, recenter: .25 },
+                  normal:     { reaction: 220, error: .13, speed: .72, fire: 600, recenter: .5 },
+                  hard:       { reaction: 130, error: .06, speed: 1.0, fire: 420, recenter: .8 },
+                  veryHard:   { reaction: 70,  error: .03, speed: 1.25, fire: 260, recenter: 1 },
+                  impossible: { reaction: 0,   error: .004, speed: 1.6, fire: 150, recenter: 1 }
+              };
+              class AI {
+                  constructor(playerToControl) { this.ctl = playerToControl; this.reactionTimer = 0; this.fireTimer = 0; this.targetY = null; this.noise = 0; this.aimOffset = 0; this.lastBall = null; this.lastSign = 0; this.setDifficulty('normal'); }
+                  setDifficulty(level) { this.level = AI_LEVELS[level] || AI_LEVELS.normal; this.targetY = null; }
+                  rollNoise() { this.noise = (Math.random() - .5) * 2 * this.level.error * game.clientHeight; this.aimOffset = (Math.random() - .5) * this.ctl.height * .55; }
+                  predict(tb) {
+                      if (tb.owner || tb.velocity[0] <= 0 || tb.serveWait > 0) {
+                          // Ball moving away: drift back toward the middle (lazier on easy levels).
+                          const mid = game.clientHeight / 2; return this.ctl.getCenterY() + (mid - this.ctl.getCenterY()) * this.level.recenter;
+                      }
+                      const paddleX = game.clientWidth - this.ctl.width - 10;
+                      const frames = Math.max(0, paddleX - (tb.x + tb.size)) / Math.max(Math.abs(tb.velocity[0]), .5);
+                      const H = Math.max(1, game.clientHeight - tb.size);
+                      let y = (tb.y + tb.velocity[1] * frames) % (2 * H); if (y < 0) y += 2 * H; if (y > H) y = 2 * H - y; // unfold any number of wall bounces
+                      return y + tb.size / 2 + this.noise + this.aimOffset;
+                  }
+                  update(deltaTime) {
+                      if (!gameRunning) return;
+                      const tb = getAITarget();
+                      if (tb.owner === this.ctl) { this.fireTimer += deltaTime; if (this.fireTimer >= this.level.fire) { this.ctl.fire(); this.fireTimer = 0; } return; }
+                      this.fireTimer = 0;
+                      const sign = Math.sign(tb.velocity[0]);
+                      if (tb !== this.lastBall || sign !== this.lastSign) { this.lastBall = tb; this.lastSign = sign; this.rollNoise(); this.reactionTimer = this.level.reaction; }
+                      this.reactionTimer += deltaTime;
+                      if (this.targetY === null || this.reactionTimer >= this.level.reaction) { this.reactionTimer = 0; this.targetY = this.predict(tb); }
+                      const diff = this.targetY - this.ctl.getCenterY();
+                      if (Math.abs(diff) < 3) return;
+                      const step = Math.min(Math.abs(diff), this.ctl.speed * this.level.speed * deltaTime / FRAME_MS);
+                      this.ctl.move(Math.sign(diff) * step);
+                  }
+              }
             // --- Intro, menu and object-based customization ---
             let editingColors = false;
             let selectedColorTarget = null;
@@ -548,13 +690,13 @@ button:hover { transform:translateY(-2px); }
                 { el: game, picker: backgroundColorPicker, name: 'Table' }
             ];
             function showMenu() {
-                clearTimeout(creditsCloseTimer); creditsCloseTimer = null;
+                clearTimeout(creditsCloseTimer); creditsCloseTimer = null; hideWinOverlay();
                 pauseGameLoop(); finishCustomize(); introVideo.pause();
                 introScreen.hidden = true; menuScreen.hidden = false; creditsScreen.hidden = true;
                 creditsRoll.classList.remove('rolling'); gameContainer.hidden = true; gameHeader.hidden = true;
                 document.getElementById('menu-play').focus();
             }
-            function showGame() {
+            function showGame() { hideWinOverlay();
                 resetPowerMatch();
                 canResumeMatch = false; stopButton.disabled = true; stopButton.textContent = "STOP";
                 introScreen.hidden = true; menuScreen.hidden = true; creditsScreen.hidden = true;
@@ -840,7 +982,7 @@ button:hover { transform:translateY(-2px); }
                  playMusic(); animationFrameId = requestAnimationFrame(update);
              }
              function startGame() {
-                 if (canResumeMatch) { resumeMatch(); return; }
+                 hideWinOverlay(); if (canResumeMatch) { resumeMatch(); return; }
                  if (editingColors) finishCustomize(); // Modified to play music on start
                  if (gameRunning) { return; }
                  console.log(`Starting game... Mode: ${gameMode}, Difficulty: ${gameMode === '1p' ? difficultySelect.value : 'N/A'}`);
@@ -878,16 +1020,42 @@ button:hover { transform:translateY(-2px); }
                     lastScoreState = null; undoButton.disabled = true;
                     if (ball) ball.reset(null);
                     updateInstructions();
-                    setTimeout(() => { alert(window.PongI18n ? window.PongI18n.translate(winnerMessage) : winnerMessage); }, 50);
                  }
              }
+             // --- Goal feedback and end-of-match screen (replaces the old alert popup) ---
+             const winOverlay = document.getElementById('win-overlay');
+             const tr = text => (window.PongI18n ? window.PongI18n.translate(text) : text);
+             function celebrateGoal(scorer) {
+                 const good = gameMode === '2p' || scorer === 1;
+                 Sound.point(good);
+                 const el = scorer === 1 ? player1ScoreEl : player2ScoreEl;
+                 for (const [node, cls] of [[el, 'score-pop'], [game, 'goal-shake']]) { node.classList.remove(cls); void node.offsetWidth; node.classList.add(cls); }
+             }
+             function showWinOverlay(winnerName, scorer) {
+                 const playerWon = gameMode === '2p' || scorer === 1;
+                 setTimeout(() => (playerWon ? Sound.victory() : Sound.defeat()), 250);
+                 document.getElementById('win-title').textContent = `${tr(winnerName)} ${tr('wins!')}`;
+                 document.getElementById('win-score').textContent = `${tr('Final Score')}: ${score[0]} - ${score[1]}`;
+                 winOverlay.classList.toggle('lost', !playerWon);
+                 winOverlay.hidden = false;
+                 document.getElementById('win-again').focus({ preventScroll: true });
+             }
+             function hideWinOverlay() { winOverlay.hidden = true; }
+             document.getElementById('win-again').addEventListener('click', () => { hideWinOverlay(); startGame(); });
+             document.getElementById('win-menu').addEventListener('click', () => { hideWinOverlay(); showMenu(); });
+             // --- Sound toggle (button or M key) ---
+             const soundButton = document.getElementById('soundButton');
+             function updateSoundButton() { soundButton.textContent = Sound.muted ? '🔇' : '🔊'; soundButton.setAttribute('aria-pressed', String(!Sound.muted)); }
+             soundButton.addEventListener('click', () => { Sound.toggle(); updateSoundButton(); });
+             document.addEventListener('keydown', e => { if (e.key.toLowerCase() === 'm' && !e.target.closest('input,select,textarea')) { Sound.toggle(); updateSoundButton(); } });
+             updateSoundButton();
              function handleResetGame() { // Modified to pause music
-                console.log("Reset button clicked.");
+                console.log("Reset button clicked."); hideWinOverlay();
                 pauseGameLoop(); // Stop the current game loop & pause music if running
                 initializeGame(); // Re-initialize everything (sets music state based on selection)
              }
              function handleUndoPoint() { if (rankedMatch) rankedMatch.undo = true; /* ... same ... */ if (!lastScoreState) { console.log("Undo clicked, but no previous score state found."); return; } console.log("Undoing last point..."); score = [...lastScoreState.score]; updateScoreDisplay(); let server = null; if (ballPossessionOnScore) { server = (lastScoreState.scorer === 1) ? player2 : player1; } ball.reset(server); console.log(`Score reverted to ${score[0]}-${score[1]}. Ball reset.`); lastScoreState = null; undoButton.disabled = true; }
-             function resetPaddles() { /* ... same ... */ try { if (player1) { player1.y = (game.clientHeight - player1.height) / 2; player1.el.style.top = `${player1.y}px`; } if (player2) { player2.y = (game.clientHeight - player2.height) / 2; player2.el.style.top = `${player2.y}px`; } } catch(e) { console.error("Error resetting paddles", e); } }
+             function resetPaddles() { /* ... same ... */ try { if (player1) { player1.y = player1.prevY = (game.clientHeight - player1.height) / 2; player1.el.style.top = `${player1.y}px`; } if (player2) { player2.y = player2.prevY = (game.clientHeight - player2.height) / 2; player2.el.style.top = `${player2.y}px`; } } catch(e) { console.error("Error resetting paddles", e); } }
              function changeDifficulty(event) { if (rankedMatch && (gameRunning || canResumeMatch) && event.target.value !== rankedMatch.difficulty) rankedMatch.changed = true; /* ... same ... */ const difficulty = event.target.value; if (ai && gameMode === '1p') { ai.setDifficulty(difficulty); updateInstructions(); } }
              function updateScoreDisplay() { /* ... same ... */ player1ScoreEl.textContent = score[0]; player2ScoreEl.textContent = score[1]; }
              function checkCollisions(current = ball) {
@@ -896,8 +1064,12 @@ button:hover { transform:translateY(-2px); }
                  if(current.velocity[0]<0 && current.x<=player1.el.offsetLeft+player1.width+current.size/2 && current.x>=player1.el.offsetLeft && current.y+current.size>player1.y && current.y<player1.y+player1.height) paddle=player1;
                  else if(current.velocity[0]>0 && current.x+current.size>=player2.el.offsetLeft-current.size/2 && current.x<=player2.el.offsetLeft+player2.width && current.y+current.size>player2.y && current.y<player2.y+player2.height) paddle=player2;
                  if(!paddle)return;
-                 const angle=(paddle.getCenterY()-(current.y+current.size/2))/(paddle.height/2)*MAX_BOUNCE_ANGLE;
-                 const speed=Math.min(14,Math.hypot(...current.velocity)+BALL_SPEED_INCREASE);
+                 // Where it hits sets the base angle; a moving paddle adds "spin" in its direction of travel.
+                 const offset=Math.max(-1,Math.min(1,(paddle.getCenterY()-(current.y+current.size/2))/(paddle.height/2)));
+                 const spin=Math.max(-.3,Math.min(.3,(paddle.vy||0)*.03));
+                 const angle=Math.max(-MAX_BOUNCE_ANGLE*1.2,Math.min(MAX_BOUNCE_ANGLE*1.2,offset*MAX_BOUNCE_ANGLE-spin));
+                 const speed=Math.min(MAX_BALL_SPEED,Math.hypot(...current.velocity)+BALL_SPEED_INCREASE);
+                 Sound.paddle(speed);
                  current.velocity=[(paddle.side==='left'?1:-1)*speed*Math.cos(angle),-speed*Math.sin(angle)];
                  current.lastHitter=paddle;
                  current.x=paddle.side==='left'?paddle.el.offsetLeft+paddle.width+1:paddle.el.offsetLeft-current.size-1;
@@ -905,10 +1077,29 @@ button:hover { transform:translateY(-2px); }
                  emitImpact(current.x+(paddle.side==='right'?current.size:0),current.y+current.size/2,paddle.side==='left'?player1ColorPicker.value:player2ColorPicker.value);
              }
 
-             function checkScored() { /* ... same ... */ if (!gameRunning || ball.owner || extraBalls.length || framesSinceStart < 5) return; if (useShield()) return; const gameWidth = game.clientWidth; let scorer = 0; if (ball.x <= 0) { scorer = 2; } else if (ball.x + ball.size >= gameWidth) { scorer = 1; } if (scorer !== 0) { lastScoreState = { score: [...score], scorer: scorer }; undoButton.disabled = false; if (scorer === 1) { score[0] += pointsPerScoreValue; } else { score[1] += pointsPerScoreValue; } updateScoreDisplay(); if (score[0] >= winScoreLimit || score[1] >= winScoreLimit) { const winnerName = score[0] >= winScoreLimit ? 'Player 1' : (gameMode === '1p' ? 'AI' : 'Player 2'); const finalScoreMsg = `Final Score: ${score[0]} - ${score[1]}`; console.log(`${winnerName} wins! ${finalScoreMsg}`); document.dispatchEvent(new CustomEvent('pong:result', { detail: { ...rankedMatch, playerScore: score[0], opponentScore: score[1], eligible: !!rankedMatch && rankedMatch.mode === '1p' && rankedMatch.target === 10 && rankedMatch.points === 1 && !rankedMatch.undo && !rankedMatch.changed && rankedMatch.session === (window.PongOnline?.userId || null) } })); rankedMatch = null; triggerWinAnimation(scorer === 1 ? 'left' : 'right'); pauseGameLoop(`${winnerName} wins! ${finalScoreMsg}`); } else { const server = ballPossessionOnScore ? (scorer === 1 ? player1 : player2) : null; ball.reset(server); } } }
+             function checkScored() { /* ... same ... */ if (!gameRunning || ball.owner || extraBalls.length || framesSinceStart < 5) return; if (useShield()) return; const gameWidth = game.clientWidth; let scorer = 0; if (ball.x <= 0) { scorer = 2; } else if (ball.x + ball.size >= gameWidth) { scorer = 1; } if (scorer !== 0) { lastScoreState = { score: [...score], scorer: scorer }; undoButton.disabled = false; if (scorer === 1) { score[0] += pointsPerScoreValue; } else { score[1] += pointsPerScoreValue; } updateScoreDisplay(); celebrateGoal(scorer); if (score[0] >= winScoreLimit || score[1] >= winScoreLimit) { const winnerName = score[0] >= winScoreLimit ? 'Player 1' : (gameMode === '1p' ? 'AI' : 'Player 2'); const finalScoreMsg = `Final Score: ${score[0]} - ${score[1]}`; console.log(`${winnerName} wins! ${finalScoreMsg}`); document.dispatchEvent(new CustomEvent('pong:result', { detail: { ...rankedMatch, playerScore: score[0], opponentScore: score[1], eligible: !!rankedMatch && rankedMatch.mode === '1p' && rankedMatch.target === 10 && rankedMatch.points === 1 && !rankedMatch.undo && !rankedMatch.changed && rankedMatch.session === (window.PongOnline?.userId || null) } })); rankedMatch = null; triggerWinAnimation(scorer === 1 ? 'left' : 'right'); pauseGameLoop(`${winnerName} wins! ${finalScoreMsg}`); showWinOverlay(winnerName, scorer); } else { const server = ballPossessionOnScore ? (scorer === 1 ? player1 : player2) : null; ball.reset(server); } } }
              function triggerWinAnimation(winnerSide) { /* ... same ... */ const colors = ['var(--win-color1)', 'var(--win-color2)', 'var(--win-color3)', 'var(--win-color4)']; const emitterX = game.clientWidth / 2; const emitterY = game.clientHeight / 2; for (let i = 0; i < WIN_PARTICLE_COUNT; i++) { const particle = document.createElement('div'); particle.classList.add('win-particle'); game.appendChild(particle); const angle = Math.random() * Math.PI * 2; const speed = 0.8 + Math.random() * 0.7; const duration = 1.5 + Math.random() * 1.0; particle.style.backgroundColor = colors[Math.floor(Math.random() * colors.length)]; particle.style.left = `${emitterX}px`; particle.style.top = `${emitterY}px`; particle.style.setProperty('--vx', Math.cos(angle) * speed); particle.style.setProperty('--vy', Math.sin(angle) * speed); particle.style.animation = `win-explode ${duration}s ease-out forwards`; setTimeout(() => { particle.remove(); }, duration * 1000); } }
              // --- Game Loop --- (Unchanged)
-             function update(time) { if (!gameRunning) { animationFrameId = null; return; } const deltaTime = time - lastUpdate; const cappedDeltaTime = Math.min(deltaTime, 50); lastUpdate = time; framesSinceStart++; try { player1.update(cappedDeltaTime); if (gameMode === '1p') { ai.update(cappedDeltaTime); } else { player2.update(cappedDeltaTime); } getLiveBalls().forEach(current => { current.update(cappedDeltaTime); checkCollisions(current); }); updatePowers(cappedDeltaTime); resolveMultiballLosses(); checkScored(); if (gameRunning) { animationFrameId = requestAnimationFrame(update); } else { console.log("Game loop ending because gameRunning became false."); animationFrameId = null; } } catch (error) { console.error("Error during game update:", error); alert(`A critical error occurred during the game loop: ${error.message}. Check the console (F12). Game stopped.`); pauseGameLoop(); } }
+             function update(time) { if (!gameRunning) { animationFrameId = null; return; } const deltaTime = time - lastUpdate; const cappedDeltaTime = Math.min(deltaTime, 50); lastUpdate = time; framesSinceStart++; try { player1.update(cappedDeltaTime); if (gameMode === '1p') { ai.update(cappedDeltaTime); } else { player2.update(cappedDeltaTime); } const k = Math.max(cappedDeltaTime / FRAME_MS, .05); for (const p of [player1, player2]) { p.vy = (p.y - p.prevY) / k; p.prevY = p.y; } /* small sub-steps so a fast ball can never tunnel through a paddle */ const steps = Math.max(1, Math.ceil(cappedDeltaTime / 6)); const sub = cappedDeltaTime / steps; for (let s = 0; s < steps; s++) { getLiveBalls().forEach(current => { current.update(sub, s === steps - 1); checkCollisions(current); }); } updatePowers(cappedDeltaTime); resolveMultiballLosses(); checkScored(); if (gameRunning) { animationFrameId = requestAnimationFrame(update); } else { console.log("Game loop ending because gameRunning became false."); animationFrameId = null; } } catch (error) { console.error("Error during game update:", error); alert(`A critical error occurred during the game loop: ${error.message}. Check the console (F12). Game stopped.`); pauseGameLoop(); } }
+             // --- Remember the player's favourite setup between visits ---
+             const SAVE_KEY = 'pinpon-settings';
+             const savedInputs = { p1: player1ColorPicker, p2: player2ColorPicker, ball: ballColorPicker, bg: backgroundColorPicker, difficulty: difficultySelect };
+             try {
+                 const saved = JSON.parse(localStorage.getItem(SAVE_KEY) || '{}');
+                 for (const [key, input] of Object.entries(savedInputs)) {
+                     const value = saved[key];
+                     if (typeof value !== 'string') continue;
+                     if (input.options ? [...input.options].some(o => o.value === value) : /^#[0-9a-f]{6}$/i.test(value)) input.value = value;
+                 }
+                 const savedMode = document.querySelector(`input[name="gameMode"][value="${saved.mode === '2p' ? '2p' : '1p'}"]`);
+                 if (saved.mode) savedMode.checked = true;
+             } catch (_) {}
+             function saveSettings() {
+                 const data = { mode: document.querySelector('input[name="gameMode"]:checked').value };
+                 for (const [key, input] of Object.entries(savedInputs)) data[key] = input.value;
+                 try { localStorage.setItem(SAVE_KEY, JSON.stringify(data)); } catch (_) {}
+             }
+             [...Object.values(savedInputs), selectedColor, ...modeSelectionRadios].forEach(input => input.addEventListener('change', saveSettings));
             // --- Start Initialization ---
              initializeGame();
         }); // End DOMContentLoaded

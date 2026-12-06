@@ -13,6 +13,8 @@ A neon arcade game with solo AI challenges, local two-player matches, a cinemati
 - Mouse: hold and drag deliberately to move a paddle. Ordinary mouse motion or clicks do not take over keyboard controls; a gameplay key cancels an active pointer drag.
 - Touch: drag a paddle. STOP pauses; RESUME continues; RESET starts over.
 - CUSTOMIZE: select either paddle, the ball or the table, then choose its color.
+- Sound: the speaker button or M toggles sound effects (remembered between visits).
+- Spin: moving your paddle as it hits the ball curves the return in that direction.
 - Credits: wheel or drag to browse. Automatic motion resumes after 1.6 seconds of inactivity and returns to the menu at the end.
 
 ## Multiball
